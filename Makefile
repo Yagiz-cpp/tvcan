@@ -13,6 +13,10 @@ all:
 vmtest: all
 	./tests/run_vm.sh $(KVER) $(TESTS)
 
+# Show what a flooding attacker does to other nodes, in a virtual machine.
+flood: all
+	./tests/run_vm.sh $(KVER) flood
+
 # Test the frame length calculation as a normal program.
 unittest:
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -23,4 +27,4 @@ clean:
 	rm -f tests/test_frame_bits
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all vmtest unittest clean
+.PHONY: all vmtest flood unittest clean

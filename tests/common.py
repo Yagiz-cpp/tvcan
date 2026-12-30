@@ -64,6 +64,12 @@ def counter(ifname, name):
         return int(f.read())
 
 
+def busy_ns():
+    """How long the bus has been busy since the module was loaded."""
+    with open("/sys/module/tvcan/parameters/busy_ns") as f:
+        return int(f.read())
+
+
 def send_wait(s, data):
     """Send; if the queue is full, try again a little later."""
     while (error := send_error(s, data)) == "ENOBUFS":

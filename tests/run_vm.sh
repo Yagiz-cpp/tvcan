@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 # Boot a throwaway virtual machine and run the tests there.
-# Usage: run_vm.sh <kernel version> [echo] [timing] [bus]
+# Usage: run_vm.sh <kernel version> [echo] [timing] [bus] [load]
 # The machine sees this computer's files read-only.
 set -eu
 
@@ -14,7 +14,7 @@ if [ ! -r "$kernel" ]; then
 fi
 
 shift
-[ $# -gt 0 ] || set -- echo timing bus
+[ $# -gt 0 ] || set -- echo timing bus load
 
 # vng's exit code is not relied upon: the last line must be printed.
 log=$(mktemp)

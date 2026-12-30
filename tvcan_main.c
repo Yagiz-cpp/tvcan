@@ -20,6 +20,7 @@
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <net/net_namespace.h>
 #include <net/rtnetlink.h>
 
@@ -50,8 +51,46 @@ static struct {
 	struct sk_buff *on_wire;	/* frame being sent, NULL if idle */
 	struct tvcan_node *sender;	/* its sender, NULL if turned off */
 	ktime_t wire_end;		/* when that frame ends */
+	u64 busy_ns;			/* duration of all frames so far */
 	struct hrtimer timer;		/* fires at wire_end */
-} tvcan_bus;
+} tvcan_bus = {
+	/* ready before tvcan_init(), because busy_ns can be read earlier */
+	.lock = __SPIN_LOCK_UNLOCKED(tvcan_bus.lock),
+	.nodes = LIST_HEAD_INIT(tvcan_bus.nodes),
+};
+
+/*
+ * Reading /sys/module/tvcan/parameters/busy_ns: how long has the bus been busy
+ * since the module was loaded? Read it twice to get the load in between.
+ */
+static int tvcan_busy_get(char *buffer, const struct kernel_param *kp)
+{
+	s64 remaining;
+	u64 busy;
+
+	spin_lock_bh(&tvcan_bus.lock);
+	busy = tvcan_bus.busy_ns;
+	/* a frame is added when it starts: leave out what is still to come */
+	remaining = ktime_to_ns(ktime_sub(tvcan_bus.wire_end, ktime_get()));
+	if (remaining > 0)
+		busy -= remaining;
+	spin_unlock_bh(&tvcan_bus.lock);
+
+	return sysfs_emit(buffer, "%llu\n", busy);
+}
+
+/* "insmod tvcan.ko busy_ns=1" ends up here. */
+static int tvcan_busy_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops tvcan_busy_ops = {
+	.get = tvcan_busy_get,
+	.set = tvcan_busy_set,
+};
+module_param_cb(busy_ns, &tvcan_busy_ops, NULL, 0444);
+MODULE_PARM_DESC(busy_ns, "Total time the bus was busy, in ns (read only)");
 
 /* Our notes on a waiting frame, kept inside its skb. */
 struct tvcan_cb {
@@ -113,6 +152,7 @@ static void tvcan_start_next(void)
 	__skb_unlink(best, &best_node->waiting);
 	netif_wake_queue(best_node->dev);	/* there is room again */
 	tvcan_bus.wire_end = ktime_add_ns(start, tvcan_cb(best)->duration_ns);
+	tvcan_bus.busy_ns += tvcan_cb(best)->duration_ns;
 }
 
 /* Hand a frame to the programs listening on `dev`. */
@@ -334,8 +374,6 @@ static int __init tvcan_init(void)
 		return -EINVAL;
 	}
 
-	spin_lock_init(&tvcan_bus.lock);
-	INIT_LIST_HEAD(&tvcan_bus.nodes);
 	hrtimer_setup(&tvcan_bus.timer, tvcan_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS_SOFT);
 	return rtnl_link_register(&tvcan_link_ops);
