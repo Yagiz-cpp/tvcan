@@ -10,4 +10,10 @@
  */
 unsigned int frame_bits(const struct can_frame *frame);
 
+/*
+ * The bits that decide arbitration, in wire order, as one number.
+ * A 0 bit wins on the wire, so the smallest number wins the bus.
+ */
+__u32 arbitration_key(const struct can_frame *frame);
+
 #endif

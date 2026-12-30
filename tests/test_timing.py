@@ -8,50 +8,12 @@ import subprocess
 import sys
 import time
 
-from common import (FRAME, check, counter, finish, load, must, open_can,
-                    received, run, send_error, send_wait)
+from common import (FRAME, check, counter, finish, frame_bits, load, must,
+                    open_can, random_frame, received, run, send_error, send_wait)
 
 SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
 SO_MEMINFO = 55
-
-
-def frame_bits(can_id, length, data):
-    """Bits on the wire. Written separately from frame_bits.c on purpose."""
-    remote = bool(can_id & socket.CAN_RTR_FLAG)
-    if can_id & socket.CAN_EFF_FLAG:
-        ident = f"{can_id & 0x1FFFFFFF:029b}"
-        bits = "0" + ident[:11] + "11" + ident[11:] + str(int(remote)) + "00"
-    else:
-        bits = "0" + f"{can_id & 0x7FF:011b}" + str(int(remote)) + "00"
-    bits += f"{length:04b}"
-    if not remote:
-        bits += "".join(f"{byte:08b}" for byte in data[:length])
-
-    # CRC as the remainder of a polynomial division
-    rest = int(bits + "0" * 15, 2)
-    for shift in range(len(bits) - 1, -1, -1):
-        if rest >> (shift + 15) & 1:
-            rest ^= 0xC599 << shift
-    bits += f"{rest:015b}"
-
-    stuffed = ""
-    for bit in bits:
-        stuffed += bit
-        if stuffed[-5:] in ("00000", "11111"):
-            stuffed += "1" if bit == "0" else "0"
-    return len(stuffed) + 13
-
-
-def random_frame(rng):
-    can_id = rng.choice((rng.getrandbits(11),
-                         rng.getrandbits(29) | socket.CAN_EFF_FLAG))
-    if rng.random() < 0.1:
-        can_id |= socket.CAN_RTR_FLAG
-    # a small number of different bytes gives many stuff bits
-    data = bytes(rng.choice((0x00, 0xFF, rng.getrandbits(8)))
-                 for _ in range(8))
-    return can_id, rng.randrange(9), data
 
 
 def recv_time(s):
@@ -89,8 +51,12 @@ def test_bitrate(bitrate, count):
     for f in frames:
         send_wait(sender, FRAME.pack(*f))
     got = [recv_time(listener) for _ in frames]
-    check(f"{bitrate} bit/s: {count} frames in order",
-          [g[0] for g in got] == [FRAME.pack(*f) for f in frames], True)
+    check(f"{bitrate} bit/s: {count} frames, each exactly once",
+          sorted(g[0] for g in got) == sorted(FRAME.pack(*f) for f in frames),
+          True)
+
+    # Waiting frames overtake each other, so use the order of arrival.
+    length = [frame_bits(*FRAME.unpack(g[0])) * 10**9 / bitrate for g in got]
 
     want = sum(length[1:])
     error = 100 * (got[-1][1] - got[0][1] - want) / want

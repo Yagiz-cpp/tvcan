@@ -6,8 +6,9 @@ behave like a real CAN bus not only in *what* is delivered, but also in *when*.
 The name stands for **timed virtual CAN**: `vcan`, the virtual CAN driver that
 comes with Linux, plus a "t" for timed.
 
-> **Status: early development.** Frames take a realistic time, but the
-> interfaces do not share one bus yet. See [Roadmap](#roadmap).
+> **Status: early development.** Frame timing and arbitration on a shared bus
+> work, but they have not been compared with a real bus yet. See
+> [Roadmap](#roadmap).
 
 ## Why?
 
@@ -26,7 +27,7 @@ So a `vcan` interface has no bus speed that could be used up. Effects such as a
 busy bus, delayed messages, or an attacker blocking everyone else by flooding
 the bus with ID `000` do not show up realistically.
 
-## How it will work
+## How it works
 
 Each virtual ECU gets its own interface, and all of them share one bus:
 
@@ -38,10 +39,10 @@ ECU C -- tvcan2 --/
 
 1. ECUs hand their frames to their own interface.
 2. When the bus is free, `tvcan` picks the waiting frame with the lowest ID.
-3. It works out how long that frame takes, from its actual bits.
+3. It calculates how long that frame takes, from its actual bits.
 4. After that time the other ECUs receive the frame, and the next one starts.
 
-Programs will not need any changes: `tvcan` uses SocketCAN, the normal Linux
+Programs do not need any changes: `tvcan` uses SocketCAN, the normal Linux
 interface for CAN, so tools like `candump` and `cansend` work as usual.
 
 ## Roadmap
@@ -50,16 +51,14 @@ interface for CAN, so tools like `candump` and `cansend` work as usual.
 |---|---|---|
 | 1 | Virtual interfaces that echo frames, like `vcan` | done |
 | 2 | Frames take as long as calculated for a real bus | done |
-| 3 | Several interfaces on one bus, with arbitration | planned |
+| 3 | Several interfaces on one bus, with arbitration | done |
 | 4 | Bus load counter and flooding (DoS) experiments | planned |
 | 5 | Comparison with a real CAN bus | planned |
 | 6 | Error frames and CAN FD | optional |
 
-**What works today:** a frame sent on `tvcan0` occupies that interface for its
-calculated duration, including stuff bits. Then it reaches the other programs
-listening on `tvcan0`. Frames that wait are sent in the order they arrived.
-Interfaces are not connected to each other yet. Only classical CAN is supported
-(up to 8 data bytes).
+**What works today:** all `tvcan` interfaces share one bus. If one ECU has
+several frames waiting, its lowest ID also goes first. Only classical CAN is
+supported (up to 8 data bytes).
 
 ## Try it
 
@@ -93,16 +92,18 @@ Then, **inside the virtual machine**:
 modprobe -a can-raw can-dev
 insmod tvcan.ko
 ip link add tvcan0 type tvcan
+ip link add tvcan1 type tvcan
 ip link set tvcan0 up
+ip link set tvcan1 up
 
-candump tvcan0 &
+candump tvcan1 &
 cansend tvcan0 123#112233
 ```
 
 The bus speed is 500 kbit/s. To change it, load the module with, for example,
 `insmod tvcan.ko bitrate=125000`.
 
-`candump` prints the frame that `cansend` sent. Type `exit` to leave; the
+`candump` prints the frame that `cansend` sent from the other interface. Type `exit` to leave; the
 virtual machine and the loaded module are then gone.
 
 Tested on Linux 6.18.7. It also compiles for 7.2.15 but has not been run there.
@@ -115,6 +116,13 @@ Tested on Linux 6.18.7. It also compiles for 7.2.15 but has not been run there.
   Other runs reached about 240 us. The delays do not add up: the total time was
   within 0.01 % of the calculated value. This was not compared with a real bus.
 - A frame is delivered after the 3-bit gap that follows it, not before.
+- There are no acknowledgements or bus errors. A node that is alone on the bus
+  can send, and two nodes may use the same ID, unlike on a real bus.
+- There is only one bus. All `tvcan` interfaces are connected to it, even if they
+  are moved to another network namespace, for example into a container. New
+  interfaces can only be created outside of such namespaces.
+- An interface sorts up to 32 waiting frames by ID. Up to 10 further frames wait
+  in front of it in the order they were sent.
 - `tvcan` does not model voltages, cables or electrical noise.
 - Limiting the rate of `vcan` with the `tc` tool is an existing, simpler
   alternative, but it does not provide arbitration between separate ECUs.
@@ -123,8 +131,8 @@ Tested on Linux 6.18.7. It also compiles for 7.2.15 but has not been run there.
 
 | Path | Content |
 |---|---|
-| `tvcan_main.c` | The interfaces and their timing |
-| `frame_bits.c` | Calculates how many bits a frame has on the wire |
+| `tvcan_main.c` | The interfaces and the shared bus |
+| `frame_bits.c` | Frame length on the wire and priority |
 | `tests/` | Tests and the script that runs them in a virtual machine |
 | `docs/asama0.md` | Survey of similar projects (in Turkish) |
 

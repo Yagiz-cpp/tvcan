@@ -106,3 +106,21 @@ unsigned int frame_bits(const struct can_frame *frame)
 
 	return buf.count + count_stuff_bits(&buf) + TAIL_BITS + INTERFRAME_BITS;
 }
+
+__u32 arbitration_key(const struct can_frame *frame)
+{
+	__u32 remote = !!(frame->can_id & CAN_RTR_FLAG);
+
+	if (frame->can_id & CAN_EFF_FLAG) {
+		__u32 id = frame->can_id & CAN_EFF_MASK;
+
+		return (id >> 18) << 21 |	/* upper 11 ID bits */
+		       1U << 20 |		/* SRR */
+		       1U << 19 |		/* IDE: extended */
+		       (id & 0x3ffff) << 1 |	/* lower 18 ID bits */
+		       remote;			/* RTR */
+	}
+
+	/* IDE (bit 19) stays 0 for a standard frame */
+	return (frame->can_id & CAN_SFF_MASK) << 21 | remote << 20;
+}

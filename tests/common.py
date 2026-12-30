@@ -86,6 +86,44 @@ def finish():
     sys.exit(bool(failures))
 
 
+def frame_bits(can_id, length, data):
+    """Bits on the wire. Written separately from frame_bits.c on purpose."""
+    remote = bool(can_id & socket.CAN_RTR_FLAG)
+    if can_id & socket.CAN_EFF_FLAG:
+        ident = f"{can_id & 0x1FFFFFFF:029b}"
+        bits = "0" + ident[:11] + "11" + ident[11:] + str(int(remote)) + "00"
+    else:
+        bits = "0" + f"{can_id & 0x7FF:011b}" + str(int(remote)) + "00"
+    bits += f"{length:04b}"
+    if not remote:
+        bits += "".join(f"{byte:08b}" for byte in data[:length])
+
+    # CRC as the remainder of a polynomial division
+    rest = int(bits + "0" * 15, 2)
+    for shift in range(len(bits) - 1, -1, -1):
+        if rest >> (shift + 15) & 1:
+            rest ^= 0xC599 << shift
+    bits += f"{rest:015b}"
+
+    stuffed = ""
+    for bit in bits:
+        stuffed += bit
+        if stuffed[-5:] in ("00000", "11111"):
+            stuffed += "1" if bit == "0" else "0"
+    return len(stuffed) + 13
+
+
+def random_frame(rng):
+    can_id = rng.choice((rng.getrandbits(11),
+                         rng.getrandbits(29) | socket.CAN_EFF_FLAG))
+    if rng.random() < 0.1:
+        can_id |= socket.CAN_RTR_FLAG
+    # a small number of different bytes gives many stuff bits
+    data = bytes(rng.choice((0x00, 0xFF, rng.getrandbits(8)))
+                 for _ in range(8))
+    return can_id, rng.randrange(9), data
+
+
 # Safety: this runs on import, before a test can load the module.
 if run("systemd-detect-virt", "--vm").returncode:
     sys.exit("Refusing to run outside a virtual machine")

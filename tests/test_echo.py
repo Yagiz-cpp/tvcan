@@ -26,12 +26,14 @@ def main():
     sender, listener = open_can("tvcan0"), open_can("tvcan0")
     other = open_can("tvcan1")
 
-    for data in (frame, longest, remote):
+    # in the order of their priority, so that none overtakes another
+    for data in (frame, remote, longest):
         sender.send(data)
     check("listener gets each frame once, unchanged, in order",
-          received(listener), [frame, longest, remote])
+          received(listener), [frame, remote, longest])
     check("sender does not get its own frames", received(sender), [])
-    check("tvcan1 is not connected to tvcan0 yet", received(other), [])
+    check("tvcan1 receives the frames too", received(other),
+          [frame, remote, longest])
     check("tx_packets", counter("tvcan0", "tx_packets"), 3)
     check("tx_bytes (a remote frame has no data)",
           counter("tvcan0", "tx_bytes"), 11)
@@ -51,6 +53,7 @@ def main():
     check("CAN FD MTU is refused",
           run("ip", "link", "set", "tvcan1", "mtu", "72").returncode != 0, True)
 
+    other.close()
     for i in range(20000):
         sender.send(FRAME.pack(0x100, 4, struct.pack("=I", i)))
         if listener.recv(16) != FRAME.pack(0x100, 4, struct.pack("=I", i)):

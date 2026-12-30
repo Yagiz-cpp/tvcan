@@ -2,10 +2,10 @@
 /*
  * tvcan - virtual CAN interfaces that imitate the timing of a real bus
  *
- * Stage 2: a sent frame occupies the interface for as long as it would occupy
- * a real bus. Then it is echoed to the programs listening on the same
- * interface. The interfaces are not connected to each other yet.
- * The structure follows the in-tree vcan driver.
+ * All tvcan interfaces are nodes on one shared bus. Only one frame is on the
+ * wire at a time, for as long as it would occupy a real bus. Then the other
+ * nodes receive it, and the waiting frame with the highest priority is next.
+ * The structure follows the in-tree vcan and vxcan drivers.
  */
 #include <linux/can.h>
 #include <linux/can/can-ml.h>
@@ -14,11 +14,13 @@
 #include <linux/ethtool.h>
 #include <linux/hrtimer.h>
 #include <linux/if_arp.h>
+#include <linux/list.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <net/net_namespace.h>
 #include <net/rtnetlink.h>
 
 #include "frame_bits.h"
@@ -30,39 +32,130 @@ static unsigned int bitrate = 500000;
 module_param(bitrate, uint, 0444);
 MODULE_PARM_DESC(bitrate, "Bus speed in bit/s, 10000 to 1000000 (default 500000)");
 
-/* Private data of one interface. */
-struct tvcan_priv {
+/* Private data of one interface, that is, one node on the bus. */
+struct tvcan_node {
 	struct can_ml_priv can_ml;	/* receiver lists used by the CAN core */
 	struct net_device *dev;
 
-	spinlock_t lock;		/* protects the fields below */
-	bool running;			/* the interface is up */
+	/* protected by tvcan_bus.lock */
+	bool running;			/* up, and in tvcan_bus.nodes */
+	struct list_head list;
 	struct sk_buff_head waiting;	/* frames in arrival order */
-	struct sk_buff *on_wire;	/* frame being sent, NULL if idle */
-	ktime_t wire_end;		/* when that frame ends */
-	struct hrtimer timer;		/* fires at wire_end */
 };
 
-/* Take the next waiting frame, if any, and put it on the wire at `start`. */
-static void tvcan_start_next(struct tvcan_priv *priv, ktime_t start)
+/* The wire shared by all nodes. */
+static struct {
+	spinlock_t lock;		/* protects the bus and its nodes */
+	struct list_head nodes;		/* the nodes that are up */
+	struct sk_buff *on_wire;	/* frame being sent, NULL if idle */
+	struct tvcan_node *sender;	/* its sender, NULL if turned off */
+	ktime_t wire_end;		/* when that frame ends */
+	struct hrtimer timer;		/* fires at wire_end */
+} tvcan_bus;
+
+/* Our notes on a waiting frame, kept inside its skb. */
+struct tvcan_cb {
+	ktime_t queued;			/* when it reached this driver */
+	u32 duration_ns;
+	u32 key;			/* the lowest one wins arbitration */
+};
+
+static struct tvcan_cb *tvcan_cb(struct sk_buff *skb)
 {
-	struct sk_buff *skb = __skb_dequeue(&priv->waiting);
-	u64 bits;
-
-	priv->on_wire = skb;
-	if (!skb)
-		return;
-
-	bits = frame_bits((struct can_frame *)skb->data);
-	priv->wire_end = ktime_add_ns(start, div_u64(bits * NSEC_PER_SEC, bitrate));
+	BUILD_BUG_ON(sizeof(struct tvcan_cb) > sizeof(skb->cb));
+	return (struct tvcan_cb *)skb->cb;
 }
 
-/* The last bit is sent: count the frame and echo it to the listeners. */
-static void tvcan_finish(struct net_device *dev, struct sk_buff *skb)
+/* When could the next frame start? KTIME_MAX if no frame is waiting. */
+static ktime_t tvcan_next_start(void)
 {
-	DEV_STATS_INC(dev, tx_packets);
-	DEV_STATS_ADD(dev, tx_bytes, can_skb_get_data_len(skb));
+	ktime_t first = KTIME_MAX;
+	struct tvcan_node *node;
+
+	list_for_each_entry(node, &tvcan_bus.nodes, list) {
+		struct sk_buff *oldest = skb_peek(&node->waiting);
+
+		if (oldest && ktime_before(tvcan_cb(oldest)->queued, first))
+			first = tvcan_cb(oldest)->queued;
+	}
+
+	/* a frame that came during the last one has to wait for its end */
+	if (ktime_before(first, tvcan_bus.wire_end))
+		return tvcan_bus.wire_end;
+	return first;
+}
+
+/* Arbitration: put the waiting frame with the lowest key on the wire. */
+static void tvcan_start_next(void)
+{
+	ktime_t start = tvcan_next_start();
+	struct tvcan_node *node, *best_node = NULL;
+	struct sk_buff *skb, *best = NULL;
+
+	list_for_each_entry(node, &tvcan_bus.nodes, list) {
+		skb_queue_walk(&node->waiting, skb) {
+			/* came too late for this round, like all after it */
+			if (ktime_after(tvcan_cb(skb)->queued, start))
+				break;
+			/* "<": on a tie the older frame of a node stays */
+			if (!best || tvcan_cb(skb)->key < tvcan_cb(best)->key) {
+				best = skb;
+				best_node = node;
+			}
+		}
+	}
+
+	tvcan_bus.on_wire = best;
+	tvcan_bus.sender = best_node;
+	if (!best)
+		return;
+
+	__skb_unlink(best, &best_node->waiting);
+	netif_wake_queue(best_node->dev);	/* there is room again */
+	tvcan_bus.wire_end = ktime_add_ns(start, tvcan_cb(best)->duration_ns);
+}
+
+/* Hand a frame to the programs listening on `dev`. */
+static int tvcan_receive(struct sk_buff *skb, struct net_device *dev)
+{
+	skb->pkt_type = PACKET_BROADCAST;
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
+	skb->dev = dev;
+	return netif_rx(skb);
+}
+
+/* The last bit is sent: every other node receives the frame. */
+static void tvcan_finish(struct sk_buff *skb, struct tvcan_node *sender)
+{
+	unsigned int len = can_skb_get_data_len(skb);
+	struct tvcan_node *node;
+
+	/* the sender was turned off in the middle of the frame */
+	if (!sender) {
+		kfree_skb(skb);
+		return;
+	}
+
+	DEV_STATS_INC(sender->dev, tx_packets);
+	DEV_STATS_ADD(sender->dev, tx_bytes, len);
 	skb_tx_timestamp(skb);
+
+	list_for_each_entry(node, &tvcan_bus.nodes, list) {
+		struct sk_buff *copy;
+
+		if (node == sender)
+			continue;
+
+		copy = skb_clone(skb, GFP_ATOMIC);
+		if (!copy) {
+			DEV_STATS_INC(node->dev, rx_dropped);
+			continue;
+		}
+		if (tvcan_receive(copy, node->dev) == NET_RX_SUCCESS) {
+			DEV_STATS_INC(node->dev, rx_packets);
+			DEV_STATS_ADD(node->dev, rx_bytes, len);
+		}
+	}
 
 	/* the sender does not want an echo: we are done with the frame */
 	if (skb->pkt_type != PACKET_LOOPBACK) {
@@ -72,44 +165,32 @@ static void tvcan_finish(struct net_device *dev, struct sk_buff *skb)
 
 	/* replaces the skb; on failure the old one is already freed */
 	skb = can_create_echo_skb(skb);
-	if (!skb)
-		return;
-
-	skb->pkt_type = PACKET_BROADCAST;
-	skb->ip_summed = CHECKSUM_UNNECESSARY;
-	skb->dev = dev;
-	netif_rx(skb);
+	if (skb)
+		tvcan_receive(skb, sender->dev);
 }
 
 /* Runs when the frame on the wire ends. */
 static enum hrtimer_restart tvcan_timer(struct hrtimer *timer)
 {
-	struct tvcan_priv *priv = container_of(timer, struct tvcan_priv, timer);
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
-	struct sk_buff *done;
 
-	spin_lock_bh(&priv->lock);
-	done = priv->on_wire;
-	/*
-	 * The timer always fires a little late. Starting the next frame at
-	 * the calculated end, not now, keeps these delays from adding up.
-	 */
-	tvcan_start_next(priv, priv->wire_end);
-	if (priv->on_wire) {
-		hrtimer_set_expires(timer, priv->wire_end);
+	spin_lock_bh(&tvcan_bus.lock);
+	tvcan_finish(tvcan_bus.on_wire, tvcan_bus.sender);
+	tvcan_start_next();
+	if (tvcan_bus.on_wire) {
+		hrtimer_set_expires(timer, tvcan_bus.wire_end);
 		restart = HRTIMER_RESTART;
 	}
-	netif_wake_queue(priv->dev);	/* there is room for a frame again */
-	spin_unlock_bh(&priv->lock);
-
-	tvcan_finish(priv->dev, done);
+	spin_unlock_bh(&tvcan_bus.lock);
 	return restart;
 }
 
 /* The kernel calls this for every frame sent on a tvcan interface. */
 static netdev_tx_t tvcan_xmit(struct sk_buff *skb, struct net_device *dev)
 {
-	struct tvcan_priv *priv = netdev_priv(dev);
+	struct tvcan_node *node = netdev_priv(dev);
+	const struct can_frame *frame;
+	u64 bits;
 
 	/* can_dropped_invalid_skb() also lets CAN FD and CAN XL through */
 	if (skb->protocol != htons(ETH_P_CAN))
@@ -120,23 +201,30 @@ static netdev_tx_t tvcan_xmit(struct sk_buff *skb, struct net_device *dev)
 		return NETDEV_TX_OK;
 
 	/* error messages are not frames and have no duration */
-	if (frame_bits((struct can_frame *)skb->data) == 0)
+	frame = (struct can_frame *)skb->data;
+	bits = frame_bits(frame);
+	if (bits == 0)
 		goto drop;
 
-	spin_lock_bh(&priv->lock);
-	if (!priv->running) {
-		spin_unlock_bh(&priv->lock);
+	tvcan_cb(skb)->duration_ns = div_u64(bits * NSEC_PER_SEC, bitrate);
+	tvcan_cb(skb)->key = arbitration_key(frame);
+
+	spin_lock_bh(&tvcan_bus.lock);
+	if (!node->running) {
+		spin_unlock_bh(&tvcan_bus.lock);
 		goto drop;
 	}
-	__skb_queue_tail(&priv->waiting, skb);
-	if (!priv->on_wire) {
-		tvcan_start_next(priv, ktime_get());
-		hrtimer_start(&priv->timer, priv->wire_end, HRTIMER_MODE_ABS_SOFT);
-	}
-	/* full: the kernel keeps further frames until the timer wakes us */
-	if (skb_queue_len(&priv->waiting) >= MAX_WAITING)
+	tvcan_cb(skb)->queued = ktime_get();
+	__skb_queue_tail(&node->waiting, skb);
+	/* full: the kernel keeps further frames until one of ours is sent */
+	if (skb_queue_len(&node->waiting) >= MAX_WAITING)
 		netif_stop_queue(dev);
-	spin_unlock_bh(&priv->lock);
+	if (!tvcan_bus.on_wire) {
+		tvcan_start_next();
+		hrtimer_start(&tvcan_bus.timer, tvcan_bus.wire_end,
+			      HRTIMER_MODE_ABS_SOFT);
+	}
+	spin_unlock_bh(&tvcan_bus.lock);
 	return NETDEV_TX_OK;
 
 drop:
@@ -145,44 +233,55 @@ drop:
 	return NETDEV_TX_OK;
 }
 
-/* "ip link set tvcan0 up" */
+/*
+ * Called when an interface is created. Any user can create interfaces in a
+ * network namespace of their own, but must not reach our bus that way. The
+ * administrator can still move an existing interface into a namespace.
+ */
+static int tvcan_dev_init(struct net_device *dev)
+{
+	return net_eq(dev_net(dev), &init_net) ? 0 : -EPERM;
+}
+
+/* "ip link set tvcan0 up": join the bus. */
 static int tvcan_open(struct net_device *dev)
 {
-	struct tvcan_priv *priv = netdev_priv(dev);
+	struct tvcan_node *node = netdev_priv(dev);
 
-	spin_lock_bh(&priv->lock);
-	priv->running = true;
-	spin_unlock_bh(&priv->lock);
+	spin_lock_bh(&tvcan_bus.lock);
+	node->running = true;
+	list_add_tail(&node->list, &tvcan_bus.nodes);
+	spin_unlock_bh(&tvcan_bus.lock);
 
 	netif_start_queue(dev);
 	return 0;
 }
 
-/* "ip link set tvcan0 down": throw away the frames that are not sent yet. */
+/* "ip link set tvcan0 down": leave the bus, throw away unsent frames. */
 static int tvcan_stop(struct net_device *dev)
 {
-	struct tvcan_priv *priv = netdev_priv(dev);
+	struct tvcan_node *node = netdev_priv(dev);
 
 	netif_stop_queue(dev);
 
-	/* from here on tvcan_xmit() cannot start the timer again */
-	spin_lock_bh(&priv->lock);
-	priv->running = false;
-	spin_unlock_bh(&priv->lock);
+	spin_lock_bh(&tvcan_bus.lock);
+	node->running = false;
+	list_del(&node->list);
 
-	/* also waits until a running tvcan_timer() has finished */
-	hrtimer_cancel(&priv->timer);
-
-	if (priv->on_wire) {
-		__skb_queue_tail(&priv->waiting, priv->on_wire);
-		priv->on_wire = NULL;
+	/* the bus stays busy until the broken frame would have ended */
+	if (tvcan_bus.sender == node) {
+		tvcan_bus.sender = NULL;
+		tvcan_bus.on_wire->dev = NULL;	/* it may be deleted soon */
+		DEV_STATS_INC(dev, tx_dropped);
 	}
-	DEV_STATS_ADD(dev, tx_dropped, skb_queue_len(&priv->waiting));
-	__skb_queue_purge(&priv->waiting);
+	DEV_STATS_ADD(dev, tx_dropped, skb_queue_len(&node->waiting));
+	__skb_queue_purge(&node->waiting);
+	spin_unlock_bh(&tvcan_bus.lock);
 	return 0;
 }
 
 static const struct net_device_ops tvcan_netdev_ops = {
+	.ndo_init = tvcan_dev_init,
 	.ndo_open = tvcan_open,
 	.ndo_stop = tvcan_stop,
 	.ndo_start_xmit = tvcan_xmit,
@@ -196,7 +295,7 @@ static const struct ethtool_ops tvcan_ethtool_ops = {
 /* Fill in a new interface before it is registered. */
 static void tvcan_setup(struct net_device *dev)
 {
-	struct tvcan_priv *priv = netdev_priv(dev);
+	struct tvcan_node *node = netdev_priv(dev);
 
 	dev->type = ARPHRD_CAN;
 	dev->mtu = CAN_MTU;		/* classical CAN only, no CAN FD */
@@ -212,13 +311,10 @@ static void tvcan_setup(struct net_device *dev)
 	dev->ethtool_ops = &tvcan_ethtool_ops;
 	dev->needs_free_netdev = true;
 
-	priv->dev = dev;
-	spin_lock_init(&priv->lock);
-	__skb_queue_head_init(&priv->waiting);
-	hrtimer_setup(&priv->timer, tvcan_timer, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_ABS_SOFT);
+	node->dev = dev;
+	__skb_queue_head_init(&node->waiting);
 
-	can_set_ml_priv(dev, &priv->can_ml);
+	can_set_ml_priv(dev, &node->can_ml);
 #ifdef CAN_CAP_CC			/* newer kernels ask what we support */
 	can_set_cap(dev, CAN_CAP_CC);
 #endif
@@ -227,7 +323,7 @@ static void tvcan_setup(struct net_device *dev)
 /* Makes "ip link add type tvcan" work. */
 static struct rtnl_link_ops tvcan_link_ops = {
 	.kind = "tvcan",
-	.priv_size = sizeof(struct tvcan_priv),
+	.priv_size = sizeof(struct tvcan_node),
 	.setup = tvcan_setup,
 };
 
@@ -237,6 +333,11 @@ static int __init tvcan_init(void)
 		pr_err("tvcan: bitrate must be between 10000 and 1000000\n");
 		return -EINVAL;
 	}
+
+	spin_lock_init(&tvcan_bus.lock);
+	INIT_LIST_HEAD(&tvcan_bus.nodes);
+	hrtimer_setup(&tvcan_bus.timer, tvcan_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS_SOFT);
 	return rtnl_link_register(&tvcan_link_ops);
 }
 
@@ -244,6 +345,10 @@ static void __exit tvcan_exit(void)
 {
 	/* also deletes the interfaces that still exist */
 	rtnl_link_unregister(&tvcan_link_ops);
+
+	/* a broken frame may still be on the wire; nobody can add more */
+	hrtimer_cancel(&tvcan_bus.timer);
+	kfree_skb(tvcan_bus.on_wire);
 }
 
 module_init(tvcan_init);

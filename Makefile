@@ -9,8 +9,9 @@ all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 # Load and test the module in a virtual machine, never on this computer.
+# To run only some tests: make vmtest TESTS="echo bus"
 vmtest: all
-	./tests/run_vm.sh $(KVER)
+	./tests/run_vm.sh $(KVER) $(TESTS)
 
 # Test the frame length calculation as a normal program.
 unittest:
