@@ -3,6 +3,7 @@ KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 
 obj-m := tvcan.o
+tvcan-y := tvcan_main.o frame_bits.o
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
@@ -11,7 +12,14 @@ all:
 vmtest: all
 	./tests/run_vm.sh $(KVER)
 
+# Test the frame length calculation as a normal program.
+unittest:
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-I. -o tests/test_frame_bits tests/test_frame_bits.c frame_bits.c
+	./tests/test_frame_bits
+
 clean:
+	rm -f tests/test_frame_bits
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all vmtest clean
+.PHONY: all vmtest unittest clean

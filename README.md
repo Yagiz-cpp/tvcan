@@ -6,8 +6,8 @@ behave like a real CAN bus not only in *what* is delivered, but also in *when*.
 The name stands for **timed virtual CAN**: `vcan`, the virtual CAN driver that
 comes with Linux, plus a "t" for timed.
 
-> **Status: early development.** The interfaces work, but the timing is not
-> implemented yet. See [Roadmap](#roadmap).
+> **Status: early development.** Frames take a realistic time, but the
+> interfaces do not share one bus yet. See [Roadmap](#roadmap).
 
 ## Why?
 
@@ -49,15 +49,17 @@ interface for CAN, so tools like `candump` and `cansend` work as usual.
 | Stage | Content | State |
 |---|---|---|
 | 1 | Virtual interfaces that echo frames, like `vcan` | done |
-| 2 | Frames take as long as on a real bus | planned |
+| 2 | Frames take as long as calculated for a real bus | done |
 | 3 | Several interfaces on one bus, with arbitration | planned |
 | 4 | Bus load counter and flooding (DoS) experiments | planned |
 | 5 | Comparison with a real CAN bus | planned |
 | 6 | Error frames and CAN FD | optional |
 
-**What works today:** a frame sent on `tvcan0` immediately reaches the other
-programs listening on `tvcan0`. Interfaces are not connected to each other yet.
-Only classical CAN is supported (up to 8 data bytes).
+**What works today:** a frame sent on `tvcan0` occupies that interface for its
+calculated duration, including stuff bits. Then it reaches the other programs
+listening on `tvcan0`. Frames that wait are sent in the order they arrived.
+Interfaces are not connected to each other yet. Only classical CAN is supported
+(up to 8 data bytes).
 
 ## Try it
 
@@ -74,6 +76,9 @@ Build the module and run the automatic tests in a temporary virtual machine:
 ```sh
 make vmtest KVER=<version>
 ```
+
+`make unittest` checks only the frame length calculation, without a virtual
+machine.
 
 To try it by hand, build it and open a shell in a virtual machine:
 
@@ -94,6 +99,9 @@ candump tvcan0 &
 cansend tvcan0 123#112233
 ```
 
+The bus speed is 500 kbit/s. To change it, load the module with, for example,
+`insmod tvcan.ko bitrate=125000`.
+
 `candump` prints the frame that `cansend` sent. Type `exit` to leave; the
 virtual machine and the loaded module are then gone.
 
@@ -101,8 +109,12 @@ Tested on Linux 6.18.7. It also compiles for 7.2.15 but has not been run there.
 
 ## Limits
 
-- The timing will not be perfect. Linux timers are slightly late, and this
-  delay will be measured and documented.
+- The timing is not perfect, because Linux timers are slightly late. In one
+  test run in a virtual machine with 4000 frames at 500 kbit/s, half of the
+  frames were at most 1.3 us late, 99 % at most 22 us, and the worst 98 us.
+  Other runs reached about 240 us. The delays do not add up: the total time was
+  within 0.01 % of the calculated value. This was not compared with a real bus.
+- A frame is delivered after the 3-bit gap that follows it, not before.
 - `tvcan` does not model voltages, cables or electrical noise.
 - Limiting the rate of `vcan` with the `tc` tool is an existing, simpler
   alternative, but it does not provide arbitration between separate ECUs.
@@ -111,7 +123,8 @@ Tested on Linux 6.18.7. It also compiles for 7.2.15 but has not been run there.
 
 | Path | Content |
 |---|---|
-| `tvcan.c` | The kernel module |
+| `tvcan_main.c` | The interfaces and their timing |
+| `frame_bits.c` | Calculates how many bits a frame has on the wire |
 | `tests/` | Tests and the script that runs them in a virtual machine |
 | `docs/asama0.md` | Survey of similar projects (in Turkish) |
 

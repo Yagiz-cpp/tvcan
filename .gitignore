@@ -8,6 +8,8 @@
 .tmp_versions/
 Module.symvers
 modules.order
+/tests/test_frame_bits
+__pycache__/
 
 # Virtual machine images and kernel sources used for testing
 *.qcow2
@@ -21,3 +23,6 @@ modules.order
 
 # Local user-space experiments, not part of the repository
 /prototip/
+
+# Local working notes, not part of the repository
+/CLAUDE.md

@@ -1,78 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Stage 1 tests: tvcan must echo frames like a normal CAN interface."""
-import errno
+"""tvcan must echo frames like a normal CAN interface."""
 import socket
 import struct
-import subprocess
-import sys
+import time
 
-FRAME = struct.Struct("=IB3x8s")
-failures = 0
-
-
-def run(*cmd):
-    return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def must(*cmd):
-    result = run(*cmd)
-    if result.returncode:
-        sys.exit(f"FAIL {' '.join(cmd)}: {result.stderr.strip()}")
-
-
-def check(name, got, want):
-    global failures
-    ok = got == want
-    failures += not ok
-    print(f"{'ok' if ok else 'FAIL':4} {name}" +
-          ("" if ok else f": got {got!r}, want {want!r}"))
-
-
-def open_can(ifname, loopback=1, own=0):
-    s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
-    s.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_LOOPBACK, loopback)
-    s.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_RECV_OWN_MSGS, own)
-    s.settimeout(0.3)
-    s.bind((ifname,))
-    return s
-
-
-def received(s):
-    """All frames waiting in the socket, as raw bytes."""
-    frames = []
-    try:
-        while True:
-            frames.append(s.recv(72))
-    except TimeoutError:
-        return frames
-
-
-def send_error(s, data):
-    """The name of the error that send() gives, or None."""
-    try:
-        s.send(data)
-    except TimeoutError:
-        return "TIMEOUT"
-    except OSError as e:
-        return errno.errorcode[e.errno]
-    return None
-
-
-def counter(ifname, name):
-    with open(f"/sys/class/net/{ifname}/statistics/{name}") as f:
-        return int(f.read())
+from common import (FRAME, check, counter, finish, load, must, open_can,
+                    received, run, send_error, send_wait)
 
 
 def main():
-    # Safety: never load the module on a real computer.
-    if run("systemd-detect-virt", "--vm").returncode:
-        sys.exit("Refusing to run outside a virtual machine")
-
-    for module in ("can-raw", "can-dev"):
-        must("modprobe", module)
-    run("dmesg", "--clear")
-    must("insmod", "tvcan.ko")
+    load()
     for ifname in ("tvcan0", "tvcan1"):
         must("ip", "link", "add", ifname, "type", "tvcan")
 
@@ -132,6 +70,7 @@ def main():
             ("CAN XL frame is dropped", ETH_P_CANXL, xl_frame, 0)):
         before = [counter("tvcan0", c) for c in ("tx_packets", "tx_dropped")]
         raw.sendto(data, ("tvcan0", proto))
+        time.sleep(0.01)
         after = [counter("tvcan0", c) for c in ("tx_packets", "tx_dropped")]
         check(f"packet socket: {name}",
               [a - b for a, b in zip(after, before)], [sent, 1 - sent])
@@ -140,7 +79,7 @@ def main():
     # with a leak send() soon gets stuck.
     silent, error = open_can("tvcan0", loopback=0), None
     for i in range(20000):
-        error = error or send_error(silent, frame)
+        error = error or send_wait(silent, frame)
     check("20000 frames without echo, no leak", error, None)
 
     must("ip", "link", "del", "tvcan1")
@@ -148,14 +87,7 @@ def main():
     check("unloading removes the interface",
           run("ip", "link", "show", "tvcan0").returncode != 0, True)
 
-    log = run("dmesg").stdout
-    bad = [line for line in log.splitlines()
-           if any(w in line for w in ("BUG", "WARNING", "Oops", "Call Trace",
-                                      "refcount", "waiting for"))]
-    check("no kernel warnings", bad, [])
-
-    print("all passed" if not failures else f"{failures} FAILED")
-    sys.exit(bool(failures))
+    finish()
 
 
 main()

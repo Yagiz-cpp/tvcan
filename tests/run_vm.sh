@@ -12,9 +12,10 @@ if [ ! -r "$kernel" ]; then
 	exit 1
 fi
 
-# vng's exit code is not relied upon: the test must print its last line.
+# vng's exit code is not relied upon: the last line must be printed.
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-timeout 90 vng -r "$kernel" --cpus 2 --memory 1G --user root \
-	--exec "python3 tests/test_echo.py" 2>&1 | tee "$log"
-grep -q '^all passed' "$log"
+timeout 90 vng -r "$kernel" --cpus 2 --memory 1G --user root --exec \
+	"python3 -B tests/test_echo.py && python3 -B tests/test_timing.py && echo VM tests passed" \
+	2>&1 | tee "$log"
+grep -q '^VM tests passed' "$log"
